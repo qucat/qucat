@@ -26,6 +26,8 @@ class TestAll(TestTutorials):
         var_dict = self.run_tutorial('tuneable_coupler.ipynb')
     def test_SNAIL(self):
         var_dict = self.run_tutorial('SNAIL.ipynb')
+    def test_transmission_line(self):
+        var_dict = self.run_tutorial('transmission_line.ipynb')
         
 if __name__ == "__main__":
     unittest.main()

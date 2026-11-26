@@ -10,4 +10,5 @@ Circuit components
     components/C.rst  
     components/R.rst
     components/NonLinearInductor.rst
+    components/TL.rst
 

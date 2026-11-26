@@ -25,6 +25,30 @@ except ImportError:
     from plotting_settings import plotting_parameters_show,plotting_parameters_normal_modes
     from _web_gui import web_gui
 
+def lambdify_rational(numerator, denominator, labels):
+    '''
+    Returns a function f(w, **kwargs) evaluating the rational
+    function numerator/denominator of the angular frequency ``w``,
+    where ``kwargs`` provides values for the symbols ``labels``.
+
+    Numerator and denominator are converted to polynomials in ``w``
+    which are evaluated using Horner's method. Contrary to a direct evaluation
+    of the expression, this avoids overflows when evaluating
+    high powers of ``w`` (for example ``w**40`` with ``w~1e11``),
+    which occur in circuits with many degrees of freedom.
+    '''
+    w = sp.Symbol('w')
+    num = sp.Poly(numerator, w)
+    den = sp.Poly(denominator, w)
+    num_coeffs = lambdify(labels, num.all_coeffs(), 'numpy')
+    den_coeffs = lambdify(labels, den.all_coeffs(), 'numpy')
+
+    def f(z, **kwargs):
+        n = np.polyval(np.array(num_coeffs(**kwargs), dtype=complex), z)
+        d = np.polyval(np.array(den_coeffs(**kwargs), dtype=complex), z)
+        return n/d
+    return f
+
 PROFILING = False
 def timeit(method):
     '''
@@ -72,6 +96,10 @@ def string_to_component(s, *arg, **kwarg):
         return C(*arg, **kwarg)        
     elif s == 'G':
         return G(*arg, **kwarg)
+    elif s == 'TL':
+        # In netlists produced by the GUI, the ground node is called '__ground'
+        kwarg.setdefault('ground', '__ground')
+        return TL(*arg, **kwarg)
 
               
 
@@ -120,6 +148,7 @@ class Qcircuit(object):
         self.junctions = []
         self.nonlinear_inductors = []
         self.resistors = []
+        self.transmission_lines = []
         self._wire = []
         self._grounds = []
 
@@ -152,8 +181,11 @@ class Qcircuit(object):
                 
         # define the function which returns the inverse of dY
         # where Y is the admittance at the nodes of an inductive element
-        for inductive_element in self.inductors+self.junctions+self.nonlinear_inductors:
-            inductive_element._compute_flux_zpf_r()
+        # (for circuits with transmission lines, which contain many inductors,
+        # this is only done when needed, see L._flux_zpf_r)
+        if len(self.transmission_lines) == 0:
+            for inductive_element in self.inductors+self.junctions+self.nonlinear_inductors:
+                inductive_element._compute_flux_zpf_r()
 
         # Initialize the flux transformation dictionary,
         # where _flux_transformation_dict[ref_node_minus,ref_node_plus,node_minus,node_plus] 
@@ -164,11 +196,34 @@ class Qcircuit(object):
         # and keyword arguments if component values need to be specified
         self._flux_transformation_dict = {}
 
-        # define the functions which returns the components of the characteristic polynomial
-        # (the roots of which are the eigen-frequencies)
-        self._char_poly_coeffs = [lambdify(self._no_value_labels, c, 'numpy') 
-            for c in self._network.compute_char_poly_coeffs(is_lossy = (len(self.resistors)>0))]
-        
+        # Method used to compute the eigenfrequencies:
+        # * 'polynomial': roots of the characteristic polynomial det(K+iwR-w^2C),
+        #       computed symbolically upon initialization of the circuit
+        # * 'matrix': numerical solution of the generalized eigenvalue problem
+        #       (K+iwR-w^2C)v = 0.
+        # The 'matrix' method is used for circuits containing transmission lines,
+        # which have many degrees of freedom. The roots of high-order polynomials
+        # are very sensitive to small errors in the polynomial coefficients
+        # and the symbolic calculation of the polynomial becomes slow.
+        if len(self.transmission_lines) > 0:
+            self._eigenfrequency_method = 'matrix'
+        else:
+            self._eigenfrequency_method = 'polynomial'
+
+        if self._eigenfrequency_method == 'polynomial':
+            # define the functions which returns the components of the characteristic polynomial
+            # (the roots of which are the eigen-frequencies)
+            self._char_poly_coeffs = [lambdify(self._no_value_labels, c, 'numpy')
+                for c in self._network.compute_char_poly_coeffs(is_lossy = (len(self.resistors)>0))]
+        else:
+            # define the functions returning the numerical
+            # inverse inductance (K), conductance (R) and capacitance (C) matrices
+            ntr = deepcopy(self._network)
+            ntr.compute_RLC_matrices()
+            self._RLC_matrices = {k: lambdify(self._no_value_labels, m, 'numpy')
+                for k, m in ntr.RLC_matrices.items()}
+            self._RLC_ground_node = ntr.RLC_ground_node
+
     @property
     def _pp(self):
         '''
@@ -245,15 +300,21 @@ class Qcircuit(object):
 
             # Compute the coefficients of the characteristic polynomial.
             # The roots of this polynomial will provide the complex eigenfrequencies
-            char_poly = npPoly([np.real(coeff(**kwargs)) for coeff in self._char_poly_coeffs])
+            # The polynomial variable is rescaled to avoid overflows in the
+            # root finding of high order polynomials (see rescale_polynomial)
+            if self._eigenfrequency_method == 'matrix':
+                w2 = self._matrix_eigenvalues(is_lossy = False, **kwargs)
+            else:
+                char_poly, scale = rescale_polynomial(
+                    [np.real(coeff(**kwargs)) for coeff in self._char_poly_coeffs])
 
-            # char_poly = remove_multiplicity(char_poly)
-        
-            # In this case, the variable of the characteristic polynomial is \omega^2
-            # And we can safely take the real part of the solution as there are no
-            # resistors in the circuit.
-            w2 = np.real(char_poly.roots())
-            w2 = polish_roots(char_poly,w2, self.root_max_iterations,np.sqrt(self.root_relative_tolerance))
+                # char_poly = remove_multiplicity(char_poly)
+
+                # In this case, the variable of the characteristic polynomial is \omega^2
+                # And we can safely take the real part of the solution as there are no
+                # resistors in the circuit.
+                w2 = np.real(char_poly.roots())
+                w2 = scale*polish_roots(char_poly,w2, self.root_max_iterations,np.sqrt(self.root_relative_tolerance))
 
             # Sometimes, when the circuits has vastly different
             # values for its circuit components or modes are too
@@ -278,11 +339,15 @@ class Qcircuit(object):
 
             # Compute the coefficients of the characteristic polynomial.
             # The roots of this polynomial will provide the complex eigenfrequencies
-            char_poly = npPoly([complex(coeff(**kwargs)) for coeff in self._char_poly_coeffs])
-            # char_poly = remove_multiplicity(char_poly)
+            if self._eigenfrequency_method == 'matrix':
+                zeta = self._matrix_eigenvalues(is_lossy = True, **kwargs)
+            else:
+                char_poly, scale = rescale_polynomial(
+                    [complex(coeff(**kwargs)) for coeff in self._char_poly_coeffs])
+                # char_poly = remove_multiplicity(char_poly)
 
-            zeta = char_poly.roots()
-            zeta = polish_roots(char_poly,zeta, self.root_max_iterations,self.root_relative_tolerance)
+                zeta = char_poly.roots()
+                zeta = scale*polish_roots(char_poly,zeta, self.root_max_iterations,self.root_relative_tolerance)
 
             # Sort solutions with increasing frequency
             order = np.argsort(np.real(zeta))
@@ -320,40 +385,157 @@ class Qcircuit(object):
         # in flux are most localized.
         inductive_elements = self.junctions+self.inductors+self.nonlinear_inductors
         ref_elt = []
+        mode_vectors = []
+        ref_flux_zpf = []
         zeta_copy = deepcopy(zeta)
         zeta = []
         
         for w in zeta_copy:
             largest_dYm1 = 0
             ref_elt_index = None
+            if self._eigenfrequency_method == 'matrix':
+                # The derivative of the admittance across each inductive
+                # element is computed numerically from the mode vector
+                v = self._mode_vector(w, **kwargs)
+                flux_zpf_r = self._numerical_flux_zpf_r(w, v, inductive_elements, **kwargs)
             for ind_index,ind in enumerate(inductive_elements):
                 try:
-                    dYm1 = ind._flux_zpf_r(w,**kwargs)
+                    if self._eigenfrequency_method == 'matrix':
+                        dYm1 = flux_zpf_r[ind_index]
+                    else:
+                        dYm1 = ind._flux_zpf_r(w,**kwargs)
                 except Exception:
                     # Computation of dYm1 failed for some reason
                     dYm1 = -1
-                    
+
                 if dYm1>largest_dYm1:
                     ref_elt_index = ind_index
                     largest_dYm1 = dYm1
 
-            if ref_elt_index is None and self.warn_discarded_mode:
+            if ref_elt_index is None:
                 # Sometimes, when the circuits has vastly different
                 # values for its circuit components or modes are too
-                # decoupled, the symbolic 
+                # decoupled, the symbolic
                 # calculations can yield an incorrect char_poly
                 # We can easily discard some of these cases by throwing away
                 # any solutions with a complex impedance (ImY'<0)
-                error_message = "Discarding f = %f Hz mode.\n"%(np.real(w/2/np.pi))
-                error_message += "since the calculation of zero-point-fluctuations was unsuccesful.\n"
-                warn(error_message)
+                if self.warn_discarded_mode:
+                    error_message = "Discarding f = %f Hz mode.\n"%(np.real(w/2/np.pi))
+                    error_message += "since the calculation of zero-point-fluctuations was unsuccesful.\n"
+                    warn(error_message)
             else:
                 zeta.append(w)
                 ref_elt.append(inductive_elements[ref_elt_index])
+                if self._eigenfrequency_method == 'matrix':
+                    mode_vectors.append(v)
+                    ref_flux_zpf.append(largest_dYm1)
         zeta = np.array(zeta)
 
         self.zeta = zeta
         self.ref_elt = ref_elt
+        if self._eigenfrequency_method == 'matrix':
+            # node fluxes of each mode
+            self._mode_vectors = mode_vectors
+            # zero-point fluctuations of flux across the reference element of each mode
+            self._ref_flux_zpf = ref_flux_zpf
+
+    def _mode_vector(self, w, **kwargs):
+        '''
+        Returns the node fluxes of the mode of (complex) angular frequency w,
+        i.e. the null vector of K+iwR-w^2C, indexed by network node
+        (including the ground node of the RLC matrices, with zero flux).
+        Only used with the 'matrix' method.
+        '''
+        K = np.array(self._RLC_matrices['L'](**kwargs), dtype=float)
+        R = np.array(self._RLC_matrices['R'](**kwargs), dtype=float)
+        C = np.array(self._RLC_matrices['C'](**kwargs), dtype=float)
+        M = K + 1j*w*R - w**2*C
+        M = M/np.amax(np.absolute(M))
+        _, _, Vh = np.linalg.svd(M)
+        v = np.conj(Vh[-1])
+        return np.insert(v, self._RLC_ground_node, 0.)
+
+    def _numerical_flux_zpf_r(self, z, v, elements, **kwargs):
+        '''
+        Numerical equivalent of L._flux_zpf_r for the 'matrix' method.
+
+        Returns, for each element of ``elements``,
+        sqrt(hbar/Re(z)/Im(dY/dw)), where Y is the admittance
+        of the circuit across the element, evaluated at
+        the eigenfrequency z, of mode vector v.
+
+        Near z, the nodal admittance matrix is M(w)/(iw) with
+        M(w) = K+iwR-w^2C, and M(w)^-1 ~ v v^T/(v^T M'(z) v (w-z))
+        (M is complex symmetric). The admittance across nodes
+        (a,b) with d = e_b-e_a is Y = 1/(iw d^T M^-1 d), such that
+        dY/dw = v^T M'(z) v/(i z (d^T v)^2).
+        '''
+        R = np.array(self._RLC_matrices['R'](**kwargs), dtype=float)
+        C = np.array(self._RLC_matrices['C'](**kwargs), dtype=float)
+        v_reduced = np.delete(v, self._RLC_ground_node)
+        dM = 1j*R - 2*z*C
+        to_return = []
+        with np.errstate(all='ignore'):
+            vMv = v_reduced@dM@v_reduced
+            for el in elements:
+                dv = v[el.node_plus]-v[el.node_minus]
+                dY = vMv/(1j*z*dv**2)
+                to_return.append(np.sqrt(hbar/np.real(z)/np.imag(dY)))
+        return np.array(to_return)
+
+    def _matrix_eigenvalues(self, is_lossy, **kwargs):
+        '''
+        Computes the solutions of det(K+iwR-w^2C) = 0 by numerically solving 
+        the corresponding (generalized) eigenvalue problem,
+        where K, R and C are the inverse inductance, 
+        conductance and capacitance matrices of the circuit.
+
+        Returns the solutions w^2 if is_lossy is False, 
+        and w otherwise. Zero-frequency solutions are removed 
+        and degenerate solutions are only returned once, consistently with 
+        the roots of the characteristic polynomial used by the 'polynomial' method.
+        '''
+        from scipy.linalg import eig
+        K = np.array(self._RLC_matrices['L'](**kwargs), dtype=float)
+        C = np.array(self._RLC_matrices['C'](**kwargs), dtype=float)
+        n = K.shape[0]
+
+        # Scale the matrices to order one to improve numerical stability
+        k_scale = np.amax(np.absolute(K))
+        c_scale = np.amax(np.absolute(C))
+        w2_scale = k_scale/c_scale
+        K = K/k_scale
+        C = C/c_scale
+
+        if not is_lossy:
+            # K v = w^2 C v
+            lam = eig(K, C, right=False)
+            lam = lam[np.isfinite(lam)]
+            lam = np.real(lam)
+            # Remove zero-frequency solutions (numerically small eigenvalues)
+            lam = lam[np.absolute(lam) > 1e-9*np.amax(np.absolute(lam))]
+            solutions = lam*w2_scale
+        else:
+            w_scale = np.sqrt(w2_scale)
+            R = np.array(self._RLC_matrices['R'](**kwargs), dtype=float)/k_scale*w_scale
+            # Linearization of the quadratic eigenvalue problem 
+            # (K + i w R - w^2 C)v = 0, with u = w v:
+            # [[0, 1], [K, iR]] [v, u] = w [[1, 0], [0, C]] [v, u]
+            I = np.eye(n)
+            Z = np.zeros((n,n))
+            A = np.block([[Z, I], [K, 1j*R]])
+            B = np.block([[I, Z], [Z, C]])
+            lam = eig(A, B, right=False)
+            lam = lam[np.isfinite(lam)]
+            lam = lam[np.absolute(lam) > 1e-6*np.amax(np.absolute(lam))]
+            solutions = lam*w_scale
+
+        # Remove duplicates
+        unique = []
+        for x in solutions:
+            if not np.any(np.isclose(x, unique, rtol = 1e-9, atol = 0)):
+                unique.append(x)
+        return np.array(unique)
 
     def _anharmonicities_per_junction(self, **kwargs):
         '''
@@ -1058,7 +1240,9 @@ class Qcircuit(object):
         # phasor through all components
         all_values = []
         for el in self.netlist:
-            if not isinstance(el,W):
+            # Transmission lines are not annotated: the current
+            # is not the same at both of their ends
+            if not isinstance(el,(W,TL)):
                 all_values.append(el.zpf(mode = mode, quantity = quantity, **kwargs))
         all_values = np.absolute(all_values)
         max_value = np.amax(all_values)
@@ -1118,7 +1302,7 @@ class Qcircuit(object):
         # For each element in the circuit, if it 
         # isn't a ground, add an arrow and a label
         for el in self.netlist:
-            if not isinstance(el,W):
+            if not isinstance(el,(W,TL)):
 
                 # phasor for the quantity and for the current
                 value = el.zpf(mode = mode, quantity = quantity, **kwargs)
@@ -1671,30 +1855,56 @@ class _Network(object):
         # for all non-wire elements
         # and make a list of all nodes
         self.nodes = []
+
+        # ``self.elements`` lists the (non-wire) components which
+        # actually make up the network. It differs from ``self.netlist``
+        # in that transmission lines are replaced by the lumped
+        # elements of their modal expansion (see the TL class)
+        self.elements = []
+
+        def add_element(el):
+            for n in [el.node_minus, el.node_plus]:
+                if n not in self.nodes:
+                    self.nodes.append(n)
+            self.elements.append(el)
+
         for el in self.netlist:
             el._node_minus_plot = el.node_minus
             el._node_plus_plot = el.node_plus
-            if not isinstance(el,W):
+            if isinstance(el,TL):
+                # Build the lumped-element expansion of the transmission line
+                # now that we know which nodes are connected by wires
+                el._ground_plot = el.ground
+                el.node_minus = plot_node_to_new_node(el._node_minus_plot)
+                el.node_plus = plot_node_to_new_node(el._node_plus_plot)
+                el.ground = plot_node_to_new_node(el._ground_plot)
+                for sub in el._build_subcomponents():
+                    sub.node_minus = plot_node_to_new_node(sub.node_minus)
+                    sub.node_plus = plot_node_to_new_node(sub.node_plus)
+                    if sub.node_minus != sub.node_plus:
+                        # shorted sub-components (for example the branch
+                        # connecting both ends of a line which are connected
+                        # to the same node) play no role and are discarded
+                        el._subcomponents.append(sub)
+                        add_element(sub)
+            elif not isinstance(el,W):
                 el.node_minus = plot_node_to_new_node(el.node_minus)
                 el.node_plus = plot_node_to_new_node(el.node_plus)
                 if el.node_minus == el.node_plus:
                     raise ValueError("Your circuit appears to be shorted, making the analysis impossible")
-                for n in [el.node_minus, el.node_plus]:
-                    if n not in self.nodes:
-                        self.nodes.append(n)
+                add_element(el)
 
-        
-        # build ``net_dict``, a dictionary such that  
-        # ``net_dict[node_A][node_B]`` gives the non-wire circuit 
+
+        # build ``net_dict``, a dictionary such that
+        # ``net_dict[node_A][node_B]`` gives the non-wire circuit
         # component connecting ``node_A`` and ``node_B``.
-        # If ``node_A`` and ``node_B`` are not connected, 
+        # If ``node_A`` and ``node_B`` are not connected,
         # calling ``net_dict[node_A][node_B]`` will raise a KeyError
         self.net_dict = {}
         for n in self.nodes:
             self.net_dict[n] = {}
-        for el in self.netlist:
-            if not isinstance(el,W):
-                self.connect(el, el.node_minus, el.node_plus)
+        for el in self.elements:
+            self.connect(el, el.node_minus, el.node_plus)
 
     @timeit
     def compute_char_poly_coeffs(self, is_lossy = True):
@@ -1765,6 +1975,7 @@ class _Network(object):
 
         # set a ground 
         ground_node = np.argmax(number_coefficients)
+        self.RLC_ground_node = ground_node
         for k in self.RLC_matrices:
             self.RLC_matrices[k].row_del(ground_node)
             self.RLC_matrices[k].col_del(ground_node)
@@ -2094,6 +2305,9 @@ class Circuit(object):
             else:
                 self.angle = EAST
 
+    def _label_text(self):
+        return to_string(self.unit, self.labels, self.values)
+
     def _draw_label(self, ax):
         pp = self._circuit._pp
         if self.angle%180. == 0.:
@@ -2109,7 +2323,7 @@ class Circuit(object):
             va = 'center'
 
         ax.text(x, y,
-                to_string(self.unit, self.labels, self.values),
+                self._label_text(),
                 fontsize=pp['label']['fontsize'],
                 ha=ha, va=va)
 
@@ -2204,6 +2418,16 @@ class Component(Circuit):
     def _flux_zpf(self, mode, **kwargs):
         self._circuit._set_zeta(**kwargs)
         w = self._circuit.zeta[mode]
+
+        if self._circuit._eigenfrequency_method == 'matrix':
+            # The voltage transfer function from the reference element
+            # to this element, at the eigenfrequency, is given by the
+            # ratio of the fluxes across both elements in the mode vector
+            v = self._circuit._mode_vectors[mode]
+            ref = self._circuit.ref_elt[mode]
+            tr = (v[self.node_plus]-v[self.node_minus])/(v[ref.node_plus]-v[ref.node_minus])
+            return tr*self._circuit._ref_flux_zpf[mode]
+
         try:
             tr = self._circuit._flux_transformation_dict[
                                         self._circuit.ref_elt[mode].node_minus,
@@ -2213,7 +2437,14 @@ class Component(Circuit):
         except KeyError:
             tr_analytical = self._circuit._network.transfer(
                 self._circuit.ref_elt[mode].node_minus, self._circuit.ref_elt[mode].node_plus, self.node_minus, self.node_plus)
-            tr = lambdify(['w']+self._circuit._no_value_labels,tr_analytical, "numpy")
+            try:
+                # Evaluating the transfer function as a ratio of polynomials
+                # avoids numerical overflows in large circuits
+                tr = lambdify_rational(
+                    *sp.fraction(sp.together(sp.sympify(tr_analytical))),
+                    self._circuit._no_value_labels)
+            except sp.PolynomialError:
+                tr = lambdify(['w']+self._circuit._no_value_labels,tr_analytical, "numpy")
             def tr_minus(w,**kwargs):
                 return -tr(w,**kwargs)
             
@@ -2483,6 +2714,13 @@ class L(Component):
             'C':0
         }
 
+    def _flux_zpf_r(self, z, **kwargs):
+        # Only called if _compute_flux_zpf_r has not been called yet:
+        # compute the function, which will be stored as an instance
+        # attribute overriding this method, and evaluate it
+        self._compute_flux_zpf_r()
+        return self._flux_zpf_r(z, **kwargs)
+
     @timeit
     def _compute_flux_zpf_r(self):
         '''
@@ -2529,10 +2767,15 @@ class L(Component):
         du = derivatives[0]
         # dv = derivatives[1]
         
-        # Convert the sympy expression for v/du to a function
-        # Note the function arguments are the angular frequency 
-        # and component values that need to be specified
-        dY = lambdify(['w']+self._circuit._no_value_labels,du/v, "numpy")
+        # Convert the sympy expression for du/v to a function
+        # Note the function arguments are the angular frequency
+        # and component values that need to be specified.
+        # Evaluating it as a ratio of polynomials avoids
+        # numerical overflows in large circuits
+        try:
+            dY = lambdify_rational(du, v, self._circuit._no_value_labels)
+        except sp.PolynomialError:
+            dY = lambdify(['w']+self._circuit._no_value_labels,du/v, "numpy")
 
         def _flux_zpf_r(z,**kwargs):
             return np.sqrt(hbar/np.real(z)/np.imag(dY(z,**kwargs)))
@@ -3029,6 +3272,352 @@ class C(Component):
             'L':0,
             'C':self._get_value(0)
         }
+
+class _TLSubcomponent(object):
+    '''
+    Mixin for the lumped inductors and capacitors which make up the
+    modal expansion of a transmission line (see :class:`TL`).
+    Their value is a function of the characteristic impedance and
+    propagation time of the parent transmission line,
+    which may be specified only later as keyword arguments.
+    '''
+    def _init_sub(self, parent, node_minus, node_plus, value_function, name):
+        Circuit.__init__(self, node_minus, node_plus)
+        self._parent = parent
+        self._value_function = value_function
+        self.labels = [None]
+        self.values = [None]
+        self.name = name
+
+    def _get_value(self, i, **kwargs):
+        Z0 = self._parent._get_value(0, **kwargs)
+        tau = self._parent._get_value(1, **kwargs)
+        return self._value_function(Z0, tau)
+
+    def __repr__(self):
+        return "<%s of %s>"%(self.name, repr(self._parent))
+
+class _TLInductor(_TLSubcomponent, L):
+    def __init__(self, *args):
+        self._init_sub(*args)
+        self.unit = 'H'
+
+class _TLCapacitor(_TLSubcomponent, C):
+    def __init__(self, *args):
+        self._init_sub(*args)
+        self.unit = 'F'
+
+class TL(Component):
+    r'''A class representing a finite length of transmission line
+    (for example a coaxial cable or a coplanar waveguide).
+
+    The line connects ``node_minus`` to ``node_plus``, and its outer conductor
+    (the shield of the coaxial cable) is connected to the ground node ``ground``.
+
+    Parameters
+    ----------
+    node_minus:     integer
+                    Index of the node connected to one end of the line
+    node_plus:      integer
+                    Index of the node connected to the other end of the line
+    Z0:             <float> or <str>
+                    Characteristic impedance of the line in Ohm,
+                    or a label (ex: ``'Z0'``), in which case its value
+                    should be passed as a keyword argument in subsequent
+                    function calls (ex: ``Z0 = 50``)
+    tau:            <float> or <str>
+                    Propagation time (in seconds) from one end of the
+                    line to the other, or a label (ex: ``'tau'``), in which case
+                    its value should be passed as a keyword argument in subsequent
+                    function calls (ex: ``tau = 100e-12``).
+                    For a line of length :math:`\ell` and phase velocity
+                    :math:`v`, :math:`\tau=\ell/v`.
+    N:              int, optional
+                    Number of modes kept in the expansion of the
+                    frequency-dependent admittance of the line (default 10).
+                    Increasing ``N`` improves the accuracy at the cost of
+                    computation time, see notes.
+    ground:         optional
+                    Label of the ground node, to which the outer conductor
+                    of the line is connected. Defaults to ``0``, the
+                    node conventionally used as ground with :class:`qucat.Network`.
+                    For circuits built with the GUI, the ground is the node
+                    connected to the ground symbols.
+    static_correction: Boolean, optional
+                    If True (default), the low-frequency contribution of the
+                    modes which are not included in the expansion
+                    (``n > N``) is added as a frequency independent
+                    capacitance. This improves the convergence of the
+                    low-frequency modes with ``N`` from :math:`\propto 1/N`
+                    to :math:`\propto 1/N^3`.
+
+    Notes
+    -----
+
+    A transmission line of characteristic impedance :math:`Z_0`
+    and propagation time :math:`\tau` is a two-port, with (exact)
+    admittance matrix
+
+    :math:`Y(\omega) = \frac{1}{Z_0}\begin{pmatrix} -i\cot\omega\tau & i\csc\omega\tau \\ i\csc\omega\tau & -i\cot\omega\tau\end{pmatrix}`.
+
+    Using the expansions
+    :math:`\cot\theta = 1/\theta + \sum_{n\ge1} 2\theta/(\theta^2-n^2\pi^2)` and
+    :math:`\csc\theta = 1/\theta + \sum_{n\ge1} (-1)^n 2\theta/(\theta^2-n^2\pi^2)`,
+    this admittance is decomposed into an inductance :math:`L_0 = Z_0\tau` connecting both
+    ends of the line and a sum of modes of frequencies
+    :math:`\omega_n = n\pi/\tau`, which are the modes of the line
+    when both its ends are shorted to ground.
+    Mode :math:`n` couples symmetrically (:math:`n` even) or
+    anti-symmetrically (:math:`n` odd) to both ends of the line,
+    with a residue corresponding to an effective capacitance
+    :math:`C_n = 2\tau/(n^2\pi^2Z_0)`.
+
+    Internally, this expansion, truncated to the first ``N`` modes, is
+    implemented by a network of inductors and capacitors
+    (with additional internal nodes, invisible to the user):
+
+    * an even mode is a series LC branch between both ends,
+    * an odd mode is a T-network made of two inductances :math:`Z_0\tau/4` from
+      both ends to an internal node, connected to ground by a capacitance
+      :math:`4C_n`. Such a T-network also adds an inductance :math:`Z_0\tau/2`
+      between both ends, which is compensated for by modifying
+      the inductance connecting both ends of the line (which can become negative,
+      even though the network as a whole remains passive).
+
+    All quantities computed by QuCAT (eigenfrequencies, loss rates,
+    zero-point fluctuations, anharmonicities, Hamiltonian)
+    then follow from the usual analysis.
+
+    Note that the number of degrees of freedom of the circuit, and hence the
+    order of the characteristic polynomial, grows with ``N``.
+    Since QuCAT computes eigenfrequencies as the roots of this polynomial,
+    numerical precision degrades when ``N`` becomes too large
+    (typically above a few tens of modes). With the default ``static_correction``,
+    a modest number of modes is generally sufficient.
+    The modes of the circuit with frequencies approaching :math:`N/2\tau`
+    are poorly described by the expansion and should be disregarded.
+
+    If both ends of the line are connected to the same node, the even modes,
+    which then decouple from the rest of the circuit, are discarded.
+
+    Examples
+    --------
+    A quarter-wavelength resonator, shorted to ground at one end, and
+    open at the other
+
+    >>> from qucat import Network, TL
+    >>> cir = Network([TL(0,1,50,100e-12,N=10)])
+    >>> cir.eigenfrequencies() # approximately 2.5, 7.5, 12.5 ... GHz
+    '''
+
+    def __init__(self, node_minus, node_plus, *args, N=10, ground=0, static_correction = True):
+        Circuit.__init__(self, node_minus, node_plus)
+        self.ground = ground
+        self.static_correction = static_correction
+        self.unit = None
+        self._subcomponents = []
+
+        if len(args) == 2 and isinstance(args[0], (list,tuple)) and isinstance(args[1], (list,tuple)):
+            # Format used by the GUI: (values, labels)
+            # with values = [Z0, tau, N] and labels = [Z0_label, tau_label]
+            values = list(args[0])+[None]*3
+            labels = list(args[1])+[None]*3
+            if values[2] is not None:
+                N = values[2]
+            Z0_value, tau_value = values[0], values[1]
+            Z0_label, tau_label = labels[0], labels[1]
+        elif len(args) in [2,3]:
+            if len(args) == 3:
+                N = args[2]
+            Z0_value, Z0_label = (None, args[0]) if isinstance(args[0], str) else (args[0], None)
+            tau_value, tau_label = (None, args[1]) if isinstance(args[1], str) else (args[1], None)
+        else:
+            raise ValueError("A transmission line should be specified as TL(node_minus, node_plus, Z0, tau, N)")
+
+        for v, l, name in [(Z0_value, Z0_label, 'Z0'), (tau_value, tau_label, 'tau')]:
+            if v is None and l is None:
+                raise ValueError("Specify either a value or a label for %s of the transmission line"%name)
+            if v is not None and v <= 0:
+                raise ValueError("%s of the transmission line should be positive"%name)
+
+        if int(N) != N or N < 0:
+            raise ValueError("The number of modes N should be a non-negative integer")
+        self.N = int(N)
+
+        self.values = [Z0_value, tau_value]
+        self.labels = [Z0_label, tau_label]
+
+    def __repr__(self):
+        return "TL(%s, %s, Z0=%s, tau=%s, N=%d)"%(
+            self._node_minus_plot if hasattr(self,'_node_minus_plot') else self.node_minus,
+            self._node_plus_plot if hasattr(self,'_node_plus_plot') else self.node_plus,
+            self.labels[0] if self.values[0] is None else self.values[0],
+            self.labels[1] if self.values[1] is None else self.values[1],
+            self.N)
+
+    @property
+    def subcomponents(self):
+        '''List of the lumped elements making up the expansion of the line
+        (only available once the line is part of a circuit).'''
+        return self._subcomponents
+
+    def _build_subcomponents(self):
+        '''
+        Returns the list of lumped elements implementing the modal expansion of the line.
+        Called by _Network.parse_netlist once self.node_minus, self.node_plus and self.ground
+        have been converted to network node indices, the returned elements
+        are connected to the "plotting" nodes, which are converted later.
+        '''
+        self._subcomponents = []
+        subs = []
+        nm, np_, g = self._node_minus_plot, self._node_plus_plot, self._ground_plot
+        ends_connected = (self.node_minus == self.node_plus)
+        if ends_connected and self.node_minus == self.ground:
+            raise ValueError(
+                "Both ends of the transmission line are connected to ground. "+
+                "Its modes are then uncoupled to the rest of the circuit, which QuCAT cannot analyze. "+
+                "Consider connecting the line to ground through small inductances instead.")
+        if ends_connected:
+            warn("Both ends of a transmission line are connected to the same node: "+
+                "its even modes are uncoupled from the circuit and are ignored.")
+
+        # Use unique names for the internal nodes
+        prefix = '__TL%d_'%id(self)
+
+        N_odd = 0
+        sum_inv_n2 = 0. # sum of 1/n^2
+        sum_alt_inv_n2 = 0. # sum of (-1)^(n+1)/n^2
+        for n in range(1, self.N+1):
+            sum_inv_n2 += 1./n**2
+            sum_alt_inv_n2 += (-1)**(n+1)/n**2
+            internal = prefix+'%d'%n
+            if n%2 == 0:
+                if not ends_connected:
+                    # series LC branch between both ends,
+                    # with C = C_n and L = Z0 tau/2
+                    subs.append(_TLCapacitor(self, nm, internal,
+                        lambda Z0, tau, n=n: 2*tau/(Z0*n**2*pi**2), 'C_mode%d'%n))
+                    subs.append(_TLInductor(self, internal, np_,
+                        lambda Z0, tau: Z0*tau/2, 'L_mode%d'%n))
+            else:
+                # T-network: two inductances Z0 tau/4 from both ends
+                # to an internal node, and a capacitance 4 C_n to ground
+                N_odd += 1
+                subs.append(_TLInductor(self, nm, internal,
+                    lambda Z0, tau: Z0*tau/4, 'L_minus_mode%d'%n))
+                subs.append(_TLInductor(self, np_, internal,
+                    lambda Z0, tau: Z0*tau/4, 'L_plus_mode%d'%n))
+                subs.append(_TLCapacitor(self, internal, g,
+                    lambda Z0, tau, n=n: 8*tau/(Z0*n**2*pi**2), 'C_mode%d'%n))
+
+        # Inductance connecting both ends of the line Z0*tau,
+        # minus Z0*tau/2 for every odd mode T-network
+        subs.append(_TLInductor(self, nm, np_,
+            lambda Z0, tau, k=(1.-2.*N_odd): Z0*tau/k, 'L_DC'))
+
+        if self.static_correction:
+            # Low frequency contribution of the modes n > N:
+            # capacitance matrix [[a, b], [b, a]] with
+            # a = sum_{n>N} C_n and b = sum_{n>N} (-1)^(n+1) C_n
+            # where sum_{n>0} C_n = tau/3/Z0
+            # and sum_{n>0} (-1)^(n+1) C_n = tau/6/Z0
+            alpha = 1./3. - 2./pi**2*sum_inv_n2
+            beta = 1./6. - 2./pi**2*sum_alt_inv_n2
+            subs.append(_TLCapacitor(self, nm, g,
+                lambda Z0, tau: (alpha+beta)*tau/Z0, 'C_static_minus'))
+            subs.append(_TLCapacitor(self, np_, g,
+                lambda Z0, tau: (alpha+beta)*tau/Z0, 'C_static_plus'))
+            subs.append(_TLCapacitor(self, nm, np_,
+                lambda Z0, tau: -beta*tau/Z0, 'C_static'))
+        return subs
+
+    def _set_component_lists(self):
+        super(TL, self)._set_component_lists()
+        self._circuit.transmission_lines.append(self)
+        for sub in self._subcomponents:
+            sub._circuit = self._circuit
+            sub._set_component_lists()
+
+    def _admittance(self):
+        raise TypeError("A transmission line is not a lumped two-terminal element")
+
+    def zpf(self, mode, quantity, **kwargs):
+        r'''Returns contribution of a mode to the zero-point fluctuations
+        of the flux or voltage difference between both ends of the line.
+
+        Parameters
+        ----------
+        mode:           integer
+                        Determine what mode to consider, where 0 designates
+                        the lowest frequency mode
+        quantity:       string
+                        One of 'flux' (in units of the reduced flux quantum) or 'voltage' (in Volts)
+        kwargs:
+                    Values for un-specified circuit components,
+                    ex: ``Z0=50``.
+        '''
+        if quantity not in ['flux','voltage']:
+            raise ValueError("For a transmission line, only the 'flux' and 'voltage' "+
+                "differences between both ends of the line are defined, "+
+                "the current or charge vary along the line.")
+        if self.node_minus == self.node_plus:
+            return 0.
+        return super(TL, self).zpf(mode, quantity, **kwargs)
+
+    def _to_string(self, use_unicode=True):
+        s = [to_string(u"Ω", [self.labels[0]], [self.values[0]], use_unicode=use_unicode),
+            to_string('s', [self.labels[1]], [self.values[1]], use_unicode=use_unicode)]
+        return ', '.join(s)
+
+    def _label_text(self):
+        return to_string(u"Ω", [self.labels[0]], [self.values[0]])+'\n'+\
+            to_string('s', [self.labels[1]], [self.values[1]])
+
+    def _draw(self):
+        pp = self._circuit._pp
+
+        length = pp['TL']['length'] # length of the shield
+        r = pp['TL']['height']/2.   # radius of the shield
+        rx = pp['TL']['ellipse_width']/2. # horizontal radius of the ellipses
+        x0 = (1.-length)/2.
+        x1 = (1.+length)/2.
+
+        line_type = []
+        x = []
+        y = []
+
+        # Central conductor leads: on the node_minus side, the lead
+        # extends to the center of the visible cut face of the cable;
+        # on the node_plus side, it stops at the edge of the cable
+        x += [np.array([0., x0]), np.array([x1+rx, 1.])]
+        y += [np.array([0., 0.]), np.array([0., 0.])]
+        line_type += ['W','W']
+
+        # Shield: top line, half ellipse at the node_plus end, bottom line,
+        # drawn as a single path so that the corners are joined smoothly
+        t = np.linspace(np.pi/2, -np.pi/2, 30)
+        x += [np.concatenate([[x0], x1+rx*np.cos(t), [x0]])]
+        y += [np.concatenate([[r], r*np.sin(t), [-r]])]
+        line_type += ['TL']
+
+        # Ellipse showing the cut face of the cable on the node_minus side
+        t = np.linspace(0, 2*np.pi, 60)
+        x += [x0+rx*np.cos(t)]
+        y += [r*np.sin(t)]
+        line_type += ['TL']
+
+        # center in x
+        x = shift(x, -1./2.)
+
+        # Note: WEST corresponds to node_minus on the left (see Circuit._set_plot_coordinates)
+        if self.angle == WEST:
+            return shift(x, self.x_plot_center), shift(y, self.y_plot_center), line_type
+        elif self.angle == EAST:
+            return shift([-xx for xx in x], self.x_plot_center), shift(y, self.y_plot_center), line_type
+        elif self.angle == SOUTH:
+            return shift(y, self.x_plot_center), shift(x, self.y_plot_center), line_type
+        elif self.angle == NORTH:
+            return shift(y, self.x_plot_center), shift([-xx for xx in x], self.y_plot_center), line_type
 
 class Admittance(Component):
     def __init__(self, node_minus, node_plus, Y):

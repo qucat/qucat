@@ -46,6 +46,7 @@ def generate_icon(comp, hover=False, selected=False):
         pp['R']['lw'] += pp['hover_increment']
         pp['J']['lw'] += pp['hover_increment']
         pp['NonLinearInductor']['lw'] += pp['hover_increment']
+        pp['TL']['lw'] += pp['hover_increment']
 
         state_string = '_hover_selected'
         ax.add_patch(Rectangle(*rect_args, edgecolor=blue, **rect_kwargs))
@@ -56,6 +57,7 @@ def generate_icon(comp, hover=False, selected=False):
         pp['R']['lw'] += pp['hover_increment']
         pp['J']['lw'] += pp['hover_increment']
         pp['NonLinearInductor']['lw'] += pp['hover_increment']
+        pp['TL']['lw'] += pp['hover_increment']
         state_string = '_hover'
         # ax.add_patch(Rectangle(*rect_args,edgecolor=lighter_blue,**rect_kwargs))
     elif selected:
@@ -81,9 +83,14 @@ def generate_icon(comp, hover=False, selected=False):
     plt.close()
 
 
-for el in ['R', 'C', 'L', 'J', 'G','NonLinearInductor']:
-    generate_icon(string_to_component(el, None, None, ''))
-    generate_icon(string_to_component(el, None, None, ''), hover=True)
-    generate_icon(string_to_component(el, None, None, ''), selected=True)
-    generate_icon(
-        string_to_component(el, None, None, ''), hover=True, selected=True)
+def make_component(el):
+    if el == 'TL':
+        # A transmission line requires values for Z0, tau and N
+        return string_to_component(el, None, None, [1., 1., 1], [None, None])
+    return string_to_component(el, None, None, '')
+
+for el in ['R', 'C', 'L', 'J', 'G','NonLinearInductor', 'TL']:
+    generate_icon(make_component(el))
+    generate_icon(make_component(el), hover=True)
+    generate_icon(make_component(el), selected=True)
+    generate_icon(make_component(el), hover=True, selected=True)

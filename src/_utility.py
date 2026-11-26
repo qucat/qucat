@@ -51,6 +51,33 @@ def polish_roots(p,roots, maxiter, rtol):
     return np.array(roots_refined)
 
 
+def rescale_polynomial(coeffs):
+    '''
+    Given the coefficients c_k (lowest order first) of a polynomial P(x),
+    returns the polynomial Q(y) = P(s*y)/M, along with the scale s,
+    such that the roots of P are s times the roots of Q.
+
+    The scale s is the geometric mean of the magnitude of the roots,
+    |c_0/c_n|^(1/n), and M normalizes the largest coefficient of Q to 1.
+    For circuits with many degrees of freedom, the coefficients of P
+    (in SI units) can span hundreds of orders of magnitude, which
+    leads to overflows when finding its roots. The coefficients of Q are
+    much more balanced.
+    '''
+    c = np.array(coeffs)
+    n = len(c)-1
+    nonzero = (c != 0)
+    if n < 1 or c[0] == 0 or c[-1] == 0 or not np.all(np.isfinite(c)):
+        return npPoly(c), 1.
+    log_abs_c = np.full(len(c), -np.inf)
+    log_abs_c[nonzero] = np.log(np.absolute(c[nonzero]))
+    log_s = (log_abs_c[0]-log_abs_c[-1])/n
+    log_abs_d = log_abs_c + np.arange(n+1)*log_s
+    log_abs_d -= np.amax(log_abs_d)
+    d = np.zeros(len(c), dtype=c.dtype)
+    d[nonzero] = c[nonzero]/np.absolute(c[nonzero])*np.exp(log_abs_d[nonzero])
+    return npPoly(d), np.exp(log_s)
+
 def remove_multiplicity(p):
     g = gcd(p, p.deriv())
     if g.degree() >= 1:

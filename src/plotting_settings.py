@@ -44,6 +44,12 @@ plotting_parameters_show = {
         "N_ridges": 4,
         "lw": 2
     },
+    "TL": {
+        "length": 0.6,
+        "height": 0.26,
+        "ellipse_width": 0.1,
+        "lw": 2
+    },
     "P": {
         "side_wire_width": 0.25
     },
@@ -77,6 +83,9 @@ pp["L"]["width"] /= scale
 pp["L"]["height"] /= scale
 pp["R"]["width"] /= scale
 pp["R"]["height"] /= scale
+pp["TL"]["length"] /= scale
+pp["TL"]["height"] /= scale
+pp["TL"]["ellipse_width"] /= scale
 pp["label"]= {
         "fontsize": 10,
         "text_position_horizontal": [0.,-pp["C"]["height"]/2-0.07],
@@ -142,6 +151,12 @@ plotting_parameters_GUI = {
             "height": 0.25,
             "N_points": 150,
             "N_ridges": 4,
+            "lw": 2
+        },
+        "TL": {
+            "length": 0.6,
+            "height": 0.26,
+            "ellipse_width": 0.1,
             "lw": 2
         },
         "P": {
