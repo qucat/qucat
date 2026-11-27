@@ -3388,12 +3388,14 @@ class TL(Component):
     zero-point fluctuations, anharmonicities, Hamiltonian)
     then follow from the usual analysis.
 
-    Note that the number of degrees of freedom of the circuit, and hence the
-    order of the characteristic polynomial, grows with ``N``.
-    Since QuCAT computes eigenfrequencies as the roots of this polynomial,
-    numerical precision degrades when ``N`` becomes too large
-    (typically above a few tens of modes). With the default ``static_correction``,
-    a modest number of modes is generally sufficient.
+    Each mode of the expansion adds a degree of freedom to the circuit.
+    Circuits containing transmission lines are therefore solved by numerically
+    diagonalizing the circuit matrices (rather than by finding the roots of
+    the symbolically computed characteristic polynomial, as is done for
+    lumped-element circuits), which remains fast and accurate for ``N`` up to
+    100 and beyond. With the default ``static_correction``, a modest number
+    of modes (``N`` of order 10 to 20) is generally sufficient: the error on
+    the frequency of the low-frequency modes then decreases as :math:`1/N^3`.
     The modes of the circuit with frequencies approaching :math:`N/2\tau`
     are poorly described by the expansion and should be disregarded.
 
